@@ -113,6 +113,10 @@
   .chip.warn{color:var(--warn);background:var(--warn-soft);border-color:transparent}
   .chip.info{color:var(--info);background:var(--info-soft);border-color:transparent}
   td .chip{margin:2px 4px 2px 0}
+  code.cp{display:inline-block;padding:3px 8px;border:1px solid var(--line);border-radius:6px;cursor:pointer;user-select:all;white-space:nowrap;font-size:12px}
+  code.cp:hover{border-color:var(--accent)}
+  code.cp.ok{border-color:var(--accent);background:var(--accent-soft)}
+  code.cp.ok::after{content:" copiado";color:var(--accent)}
   .lk{flex:none;padding:0 5px;border:1px solid var(--line);border-radius:999px;font-size:10px;line-height:15px;color:var(--muted);text-decoration:none;white-space:nowrap}
   .lk:hover,.lk:focus-visible{color:var(--text);border-color:var(--line2)}
   .meta{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:16px}
@@ -552,6 +556,13 @@ function extraView(slug) {
   $('#xpos').addEventListener('change', (e) => { xv.pos = e.target.checked; renderExtraTable(); });
   $('#xref').addEventListener('click', () => loadExtra(true));
   $('#xtbl').addEventListener('click', (e) => {
+    const cp = e.target.closest('[data-copy]');
+    if (cp) {
+      const done = () => { cp.classList.add('ok'); setTimeout(() => cp.classList.remove('ok'), 1200); };
+      // where the clipboard API is refused, copy the selection the old way; if that fails too the text stays selected for Ctrl+C
+      const old = () => { getSelection().selectAllChildren(cp); if (document.execCommand('copy')) done(); };
+      return void (navigator.clipboard ? navigator.clipboard.writeText(cp.dataset.copy).then(done, old) : old());
+    }
     const th = e.target.closest('th[data-k]');
     if (!th) return;
     const k = th.dataset.k;
@@ -607,7 +618,7 @@ function renderExtraTable() {
   });
   const shown = rows.slice(0, 500);
   $('#xcount').textContent = `Total: ${d.rows.length}` + (rows.length < d.rows.length ? ` · Com o filtro: ${rows.length}` : '') + (shown.length < rows.length ? ` · Mostrando ${shown.length} de ${rows.length}` : '');
-  const head = d.columns.map((c) => `<th class="${c.type === 'text' ? '' : 'num'}${c.key === key ? ' sorted' : ''}" data-k="${esc(c.key)}">${esc(c.label)}${c.key === key ? (dir === 'asc' ? ' ▲' : ' ▼') : ''}</th>`).join('');
+  const head = d.columns.map((c) => `<th class="${LEFT.includes(c.type) ? '' : 'num'}${c.key === key ? ' sorted' : ''}" data-k="${esc(c.key)}">${esc(c.label)}${c.key === key ? (dir === 'asc' ? ' ▲' : ' ▼') : ''}</th>`).join('');
   const iconCol = d.columns.find((c) => c.type === 'text'), iconKey = iconCol?.key; // o ícone da linha vai antes da 1ª coluna de texto
   // Mercado/Wiki só quando essa coluna é nome de item ou gema (name, base); colour e effect (notável) não têm
   // links: false turns the Mercado/Wiki links off for a name that is not an item (poe.ninja builds)
@@ -621,14 +632,17 @@ function renderExtraTable() {
   $('#xtbl').innerHTML = `<div class="card"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
 }
 
+const LEFT = ['text', 'copy']; // column types that are not numbers
 function xcls(c, r) {
-  return (c.type === 'text' ? '' : 'num') + (c.type === 'chaos' && c.key === 'profit' ? (r.profit > 0 ? ' pos' : r.profit < 0 ? ' neg' : '') : '');
+  return (LEFT.includes(c.type) ? '' : 'num') + (c.type === 'chaos' && c.key === 'profit' ? (r.profit > 0 ? ' pos' : r.profit < 0 ? ' neg' : '') : '');
 }
 
 function xfmt(c, v) {
   if (v == null) return '-';
   if (c.type === 'chaos') return esc(money(v));
   if (c.type === 'text') return esc(v);
+  // a stash search filter: one click copies it; user-select:all still lets it be copied by hand where the clipboard is blocked
+  if (c.type === 'copy') return `<code class="cp" data-copy="${esc(v)}" title="Clique para copiar">${esc(v)}</code>`;
   if (!Number.isFinite(v)) return '-';
   if (c.type === 'int') return (Math.round(v) || 0).toLocaleString('pt-BR');
   if (c.type === 'pct') return `${r1(v)}%`;

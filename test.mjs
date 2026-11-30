@@ -6,6 +6,7 @@ import { belt, UNID, BELT_IDS } from './custom.mjs';
 import { at, smooth, exact, dayOf, forecast, backtest, sinal, confidence, liveCheck } from './forecast.mjs';
 import { gemPrice, sparkPrices } from './prices.mjs';
 import { decodeCode, parseItem, stripColors } from './public/build.js';
+import { norm, indexStats, tradeQuery } from './trade.mjs';
 import { deflateSync } from 'node:zlib';
 import { slug, candidateIds } from './import-history.mjs';
 import { hourPrices } from './import-hours.mjs';
@@ -207,6 +208,7 @@ try {
   assert.ok(Array.isArray(list) && list.length > 0 && list.every((x) => x.group && (x.n === null || typeof x.n === 'number')));
   assert.equal((await call('/api/extras?league=Nope', { cookie: admin })).status, 400);
   assert.equal((await call('/api/build/prices', { method: 'POST', cookie: admin, body: { league: 'Covens' } })).status, 400); // arrays missing
+  assert.equal((await call('/api/build/prices', { method: 'POST', cookie: admin, body: { league: 'Covens', uniques: [], gems: [], rares: 'x' } })).status, 400); // rares not an array
   for (let i = 0; i < 10; i++) assert.equal((await login('ghost', 'x')).status, 401);
   assert.equal((await login('ghost', 'x')).status, 429);
 } finally {
@@ -408,7 +410,8 @@ assert.deepEqual([armour.rarity, armour.name, armour.base, armour.links, armour.
 assert.deepEqual(armour.implicits, [{ text: '+35% to Armour', crafted: false, fractured: false }]);
 assert.deepEqual(armour.mods, [{ text: '+70 to maximum Life', crafted: false, fractured: false }, { text: '+15% to Fire Resistance', crafted: true, fractured: false }]);
 // a rare ring: no Sockets line, so no links; a fractured mod
-const ring = parseItem('Rarity: RARE\nDoom Coil\nOpal Ring\nImplicits: 1\n+12% to Lightning Resistance\n{fractured}+30% to Cold Resistance');
+const ring = parseItem('Rarity: RARE\nDoom Coil\nOpal Ring\nImplicits: 1\n+12% to Lightning Resistance\n{fractured}+30% to Cold Resistance\nFractured Item');
+assert.equal(ring.mods.length, 1); // "Fractured Item" is a state line, not a mod
 assert.deepEqual([ring.rarity, ring.name, ring.base, ring.links], ['rare', 'Doom Coil', 'Opal Ring', 0]);
 assert.deepEqual(ring.implicits, [{ text: '+12% to Lightning Resistance', crafted: false, fractured: false }]);
 assert.deepEqual(ring.mods, [{ text: '+30% to Cold Resistance', crafted: false, fractured: true }]);
@@ -425,5 +428,36 @@ assert.deepEqual([jewel.rarity, jewel.name, jewel.base, jewel.implicits], ['rare
 assert.deepEqual(jewel.mods, [{ text: '+7% to Fire Damage over Time Multiplier', crafted: false, fractured: false }, { text: '6% increased maximum Life', crafted: false, fractured: false }]);
 // colour codes go out of labels and item names
 assert.equal(stripColors('^xE05030Boss ^4<<Level 1-30>>'), 'Boss <<Level 1-30>>');
+
+// trade.mjs: rare searches from a fake stats list (the real list comes from the trade API, so the tests stay offline)
+assert.equal(norm('+# to maximum Life'), norm('+92 to maximum Life'));
+assert.equal(norm('Enemies within 6 metres have +#% to Fire Resistance'), norm('Enemies within 6 metres have +15% to Fire Resistance'));
+const tIdx = indexStats([
+  { id: 'explicit', entries: [
+    { id: 'explicit.stat_life', text: '+# to maximum Life', type: 'explicit' },
+    { id: 'explicit.stat_armour', text: '#% increased Armour', type: 'explicit' },
+    { id: 'explicit.stat_armour_local', text: '#% increased Armour (Local)', type: 'explicit' },
+    { id: 'explicit.stat_phys', text: 'Adds # to # Physical Damage (Local)', type: 'explicit' },
+    { id: 'explicit.stat_fire', text: 'Enemies within 6 metres have +#% to Fire Resistance', type: 'explicit' },
+    { id: 'explicit.stat_gems', text: '+# to Level of Socketed Gems', option: { options: [] }, type: 'explicit' },
+    { id: 'explicit.stat_two', text: 'Line one\nLine two', type: 'explicit' },
+  ] },
+  { id: 'fractured', entries: [{ id: 'fractured.stat_life', text: '+# to maximum Life', type: 'fractured' }] },
+  { id: 'implicit', entries: [{ id: 'implicit.stat_dex', text: '+# to Dexterity', type: 'implicit' }] },
+]);
+assert.ok(tIdx.explicit.has(norm('+# to maximum Life')) && tIdx.fractured.has(norm('+# to maximum Life')));
+assert.equal(tIdx.explicit.has(norm('+# to Level of Socketed Gems')), false); // option entries are skipped
+assert.equal(tIdx.explicit.has('line one line two'), false); // and texts with a line break
+const armourMod = { text: '12% increased Armour', crafted: false, fractured: false };
+const armourFilters = (base, slot) => tradeQuery(tIdx, { base, slot, mods: [armourMod] }).q.query.stats[0].filters;
+assert.deepEqual(armourFilters('Glorious Plate', 'Body Armour'), [{ id: 'explicit.stat_armour_local', value: { min: 9 } }]); // armour: the (Local) id, 12 x 0.8
+assert.deepEqual(armourFilters('Opal Ring', 'Ring 1'), [{ id: 'explicit.stat_armour', value: { min: 9 } }]); // a ring: the plain id
+const frac = tradeQuery(tIdx, { base: 'Opal Ring', slot: 'Ring 1', mods: [{ text: '+70 to maximum Life', crafted: false, fractured: true }] });
+assert.deepEqual(frac.q.query.stats[0].filters, [{ id: 'fractured.stat_life', value: { min: 56 } }]);
+const craft = tradeQuery(tIdx, { base: 'Opal Ring', slot: 'Ring 1', mods: [{ text: '+92 to maximum Life', crafted: true, fractured: false }, { text: '+70 to maximum Life', crafted: false, fractured: false }] });
+assert.deepEqual([craft.used, craft.total, craft.q.query.stats[0].filters], [1, 2, [{ id: 'explicit.stat_life', value: { min: 56 } }]]); // crafted: not searched, but counted
+assert.deepEqual(tradeQuery(tIdx, { base: 'Glorious Plate', slot: 'Body Armour', mods: [{ text: 'Adds 10 to 20 Physical Damage', crafted: false, fractured: false }] }).q.query.stats[0].filters, [{ id: 'explicit.stat_phys', value: { min: 12 } }]); // mean 15 x 0.8
+assert.deepEqual(tradeQuery(tIdx, { base: 'Opal Ring', slot: 'Ring 1', mods: [{ text: 'Enemies within 6 metres have +15% to Fire Resistance', crafted: false, fractured: false }] }).q.query.stats[0].filters, [{ id: 'explicit.stat_fire', value: { min: 12 } }]); // the 6 is no value
+assert.equal(tradeQuery(tIdx, { base: 'Opal Ring', slot: 'Ring 1', mods: [{ text: '+5 to Dexterity', crafted: false, fractured: false }] }), null); // only an implicit stat: nothing to search
 
 console.log(`ok ${strategies.length} estratégias`);

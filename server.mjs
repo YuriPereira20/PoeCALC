@@ -8,6 +8,7 @@ import { belt, UNID, BELT_IDS, BELT_ICON } from './custom.mjs';
 import { STARTS, backtest, confidence, dayOf, forecast } from './forecast.mjs';
 import { hashPassword, verifyPassword, sign, verify } from './auth.mjs';
 import { buildDays } from './extras/_builds.mjs';
+import { tradeIndex, tradeQuery } from './trade.mjs';
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3210;
@@ -236,15 +237,19 @@ const itemHistory = async (u, res) => {
   json(res, 200, { id, name: line?.name ?? id, icon: base.icons?.[id] ?? (BELT_IDS.includes(id) ? BELT_ICON : null), league, day, now, past, cur, band, at, hours, count: cache?.counts?.[id] ?? null, volume: cache?.market?.find((m) => m.id === id)?.volume ?? null });
 };
 
-// POST /api/build/prices: the prices of a build's uniques and gems, from the gear index of the last price refresh.
-// Each answer sits at the index of the request it answers.
+// POST /api/build/prices: the prices of a build's uniques and gems, from the gear index of the last price refresh,
+// and a trade search for each rare. Each answer sits at the index of the request it answers.
 const buildPrices = async (req, res) => {
-  const { league, uniques, gems } = await readBody(req);
+  // rares carry their mods, so this body can be bigger than the 10 KB of the other routes
+  const { league, uniques, gems, rares = [] } = await readBody(req, 100_000);
   if (!LEAGUES.includes(league)) return json(res, 400, { error: 'Liga inválida' });
   const okName = (x) => typeof x?.name === 'string' && x.name.length <= 100;
-  if (!Array.isArray(uniques) || !Array.isArray(gems) || uniques.length > 100 || gems.length > 200
+  const okRare = (x) => typeof x?.base === 'string' && x.base.length <= 100 && typeof x.slot === 'string' && x.slot.length <= 40
+    && Array.isArray(x.mods) && x.mods.length <= 30 && x.mods.every((m) => typeof m?.text === 'string' && m.text.length <= 300);
+  if (!Array.isArray(uniques) || !Array.isArray(gems) || !Array.isArray(rares) || uniques.length > 100 || gems.length > 200 || rares.length > 60
     || !uniques.every((x) => okName(x) && Number.isFinite(x.links))
-    || !gems.every((x) => okName(x) && Number.isFinite(x.level) && Number.isFinite(x.quality))) return json(res, 400, { error: 'Dados inválidos' });
+    || !gems.every((x) => okName(x) && Number.isFinite(x.level) && Number.isFinite(x.quality))
+    || !rares.every(okRare)) return json(res, 400, { error: 'Dados inválidos' });
   const cache = await readFile(join(ROOT, 'data', `prices-${leagueFile(league)}.json`), 'utf8').then(JSON.parse, () => null);
   const gear = cache?.gear;
   if (!gear) return json(res, 503, { error: 'Sem preços de equipamento ainda: clique em Atualizar preços' });
@@ -252,6 +257,11 @@ const buildPrices = async (req, res) => {
   const has = Object.hasOwn;
   // Path of Building writes names without accents (Doppelganger Guise), poe.ninja with them: on a miss, compare without accents
   const plain = (s) => s.normalize('NFD').replace(/\p{M}/gu, '');
+  // without the trade index the prices still come back, only with no rare searches
+  let idx = null;
+  if (rares.length) {
+    try { idx = await tradeIndex(); } catch (e) { console.warn('busca de mods do trade indisponível:', e.message); }
+  }
   json(res, 200, {
     uniques: uniques.map(({ name, links }) => {
       const key = has(gear.uniques, name) ? name : Object.keys(gear.uniques).find((k) => plain(k) === plain(name));
@@ -266,6 +276,9 @@ const buildPrices = async (req, res) => {
       const r = g && gemPrice(g.v, level, quality);
       return r ? { ...r, icon: g.icon } : null;
     }),
+    rares: idx ? rares.map((rare) => tradeQuery(idx, {
+      base: rare.base, slot: rare.slot, mods: rare.mods.map(({ text, crafted, fractured }) => ({ text, crafted: crafted === true, fractured: fractured === true })),
+    })) : [],
   });
 };
 
@@ -313,12 +326,12 @@ const fail = (status, message) => Object.assign(new Error(message), { status });
 const jsonOnly = (req) => {
   if (!req.headers['content-type']?.startsWith('application/json')) throw fail(415, 'Envie application/json');
 };
-const readBody = async (req) => {
+const readBody = async (req, max = 10_000) => {
   jsonOnly(req);
   const chunks = [];
   let size = 0;
   for await (const c of req) {
-    if ((size += c.length) > 10_000) throw fail(413, 'Dados grandes demais');
+    if ((size += c.length) > max) throw fail(413, 'Dados grandes demais');
     chunks.push(c);
   }
   try { return JSON.parse(Buffer.concat(chunks).toString()) ?? {}; } catch { throw fail(400, 'JSON inválido'); }

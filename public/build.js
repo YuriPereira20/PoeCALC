@@ -65,7 +65,8 @@ export function parseItem(text) {
   const base = hasBase ? all[2] ?? null : null;
   const rest = all.slice(hasBase ? 3 : 2);
   const corrupted = rest.includes('Corrupted');
-  const lines = rest.filter((l) => l !== 'Corrupted');
+  // state lines that PoB writes among the mods
+  const lines = rest.filter((l) => !/^(Corrupted|Fractured Item|Synthesised Item)$/.test(l));
   const at = lines.findIndex((l) => /^Implicits: \d+$/.test(l));
   const head = at < 0 ? lines.filter(isHeader) : lines.slice(0, at);
   const body = at < 0 ? lines.filter((l) => !isHeader(l)) : lines.slice(at + 1);

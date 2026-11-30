@@ -833,10 +833,11 @@ async function importBuild(code) {
   $('#bout').innerHTML = '<p class="muted"><span class="spin"></span> Carregando preços...</p>';
   const uniques = b.items.filter((i) => i.rarity === 'unique' || i.rarity === 'relic').map((i) => ({ name: i.name, links: i.links }));
   const gems = b.groups.flatMap((g) => g.gems.map((x) => ({ name: x.name, level: x.level, quality: x.quality })));
+  const rares = b.items.filter((i) => i.rarity === 'rare' && i.base).map((i) => ({ base: i.base, slot: i.slot, mods: i.mods }));
   // a failed price request leaves the build on screen, without prices
   let pr = { uniques: [], gems: [] };
   try {
-    const r = await api('/api/build/prices', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ league: lg, uniques, gems }) });
+    const r = await api('/api/build/prices', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ league: lg, uniques, gems, rares }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     pr = j;
@@ -853,6 +854,7 @@ function buildHtml(b, pr, lg) {
   const G = b.groups.flatMap((g) => g.gems);
   const up = new Map(U.map((it, k) => [it, pr.uniques?.[k]]));
   const gp = new Map(G.map((x, k) => [x, pr.gems?.[k]]));
+  const rq = new Map(b.items.filter((i) => i.rarity === 'rare' && i.base).map((it, k) => [it, pr.rares?.[k]]));
   const S = b.stats, num = (v) => (Number.isFinite(v) ? Math.round(v).toLocaleString('pt-BR') : '-');
   const dps = [S.FullDPS, S.CombinedDPS, S.TotalDPS].find((v) => v > 0);
   const cards = [['Vida', S.Life], ['Energy Shield', S.EnergyShield], ['Mana', S.Mana], ['DPS', dps], ['Vida efetiva', S.TotalEHP], ['Armadura', S.Armour], ['Evasão', S.Evasion]]
@@ -866,10 +868,13 @@ function buildHtml(b, pr, lg) {
   const itemRows = b.items.map((it) => {
     const p = it.rarity === 'unique' ? up.get(it) : null;
     const tagged = it.rarity === 'unique' || it.rarity === 'relic';
+    // a rare with a result: the trade search with its base and the mods that matched
+    const t = rq.get(it);
+    const search = t ? `<a class="lk" href="${esc(`https://www.pathofexile.com/trade/search/${encodeURIComponent(lg)}?q=${encodeURIComponent(JSON.stringify(t.q))}`)}" target="_blank" rel="noopener noreferrer" title="Abrir no mercado oficial uma busca com a base e os mods deste item">Buscar parecido</a> <small class="muted">${esc(t.used)} de ${esc(t.total)} mods</small>` : '';
     const chips = [it.links >= 5 ? `${it.links}L` : '', it.corrupted ? 'Corrompido' : ''].filter(Boolean).map((c) => `<span class="chip">${esc(c)}</span>`).join(' ');
     const base = it.base ? `<br><small class="muted">${esc(it.base)}</small>` : '';
     const mods = [...it.implicits.map((m) => `<small class="muted">${modHtml(m)}</small>`), ...it.mods.map((m) => `<small>${modHtml(m)}</small>`)].join('<br>');
-    return `<tr><td>${esc(it.slot)}</td><td><span class="wi">${p ? ico(p.icon) : ''}<span><span class="${esc(`r-${it.rarity}`)}">${esc(it.name)}</span>${base}<br>${chips} ${tagged ? links(it.name, lg) : ''}</span></span></td><td class="num">${p ? esc(money(p.price)) + (p.max > 2 * p.min ? `<br><small class="muted" title="O preço deste único depende da variante ou dos mods; o valor de cima é o da variante mais anunciada">de ${esc(money(p.min))} a ${esc(money(p.max))}</small>` : '') : '-'}</td><td class="num">${p && Number.isFinite(p.listings) ? p.listings.toLocaleString('pt-BR') : '-'}</td><td>${mods}</td></tr>`;
+    return `<tr><td>${esc(it.slot)}</td><td><span class="wi">${p ? ico(p.icon) : ''}<span><span class="${esc(`r-${it.rarity}`)}">${esc(it.name)}</span>${base}<br>${chips} ${tagged ? links(it.name, lg) : ''}${search}</span></span></td><td class="num">${p ? esc(money(p.price)) + (p.max > 2 * p.min ? `<br><small class="muted" title="O preço deste único depende da variante ou dos mods; o valor de cima é o da variante mais anunciada">de ${esc(money(p.min))} a ${esc(money(p.max))}</small>` : '') : '-'}</td><td class="num">${p && Number.isFinite(p.listings) ? p.listings.toLocaleString('pt-BR') : '-'}</td><td>${mods}</td></tr>`;
   });
   const gemRows = b.groups.flatMap((g) => g.gems.map((x, j) => {
     const p = gp.get(x);
@@ -884,7 +889,7 @@ function buildHtml(b, pr, lg) {
     <div class="card"><table><thead><tr><th>Slot</th><th>Item</th><th class="num">Preço</th><th class="num">Anúncios</th><th>Mods</th></tr></thead><tbody>${itemRows.join('')}</tbody></table></div>
     <h3>Gemas</h3>
     <div class="card"><table><thead><tr><th>Grupo</th><th>Gema</th><th class="num">Nível / qualidade</th><th class="num">Preço</th></tr></thead><tbody>${gemRows.join('')}</tbody></table></div>
-    <p class="note">Raros, mágicos e bases ainda não têm preço nem busca por mods: isso vem na próxima etapa. O preço de um único é o da versão mais anunciada; nos que mudam com os mods (Watcher's Eye, Forbidden Flame e Flesh, jóias Timeless) ele é só o piso. Os números de vida e DPS são os que o Path of Building calculou.</p>`;
+    <p class="note">Itens raros não têm preço: "Buscar parecido" abre o mercado oficial com a base do item e os mods que foi possível casar, cada um com mínimo de 80% do valor; mods craftados ficam de fora. Mágicos e bases ainda não têm busca. O preço de um único é o da versão mais anunciada; nos que mudam com os mods (Watcher's Eye, Forbidden Flame e Flesh, jóias Timeless) ele é só o piso. Os números de vida e DPS são os que o Path of Building calculou.</p>`;
 }
 
 // #/admin: logins; the server answers 403 to anyone who is not an admin

@@ -1,8 +1,9 @@
 // Trade site searches for rare items: each mod is matched to its trade stat id, and a search of the base with those mods is built.
-// The stat list is the trade API's: read once a day and kept in memory.
+// The stat list is the trade API's, kept in data/trade-stats.json.
+import { readFile, writeFile } from 'node:fs/promises';
 
 const STATS_URL = 'https://www.pathofexile.com/api/trade/data/stats';
-const DAY = 24 * 60 * 60 * 1000;
+const STATS_FILE = new URL('data/trade-stats.json', import.meta.url);
 
 // one key per stat text: "+92 to maximum Life" and "+# to maximum Life" both become "# to maximum life"
 export const norm = (s) => s.toLowerCase().replace(/[+-]?(\d+(\.\d+)?|#)/g, '#').replace(/\s+/g, ' ').trim();
@@ -46,19 +47,18 @@ export function tradeQuery(idx, { base, slot, mods }) {
   };
 }
 
-// the list is kept for a day; when a refresh fails the older list is used; concurrent callers share one request
-// shortcut: a failed refresh is retried by every request until it works, so a trade outage adds up to 10 s to each import; remember the failure for a few minutes if that shows up
-let index = null, indexAt = 0, pending = null;
-export async function tradeIndex() {
-  if (index && Date.now() - indexAt < DAY) return index;
-  pending ??= fetch(STATS_URL, { headers: { 'user-agent': 'poe-profit-calculator/1.0' }, signal: AbortSignal.timeout(10000) })
-    .then(async (r) => {
-      if (!r.ok) throw new Error(`trade respondeu HTTP ${r.status}`);
-      index = indexStats((await r.json()).result);
-      indexAt = Date.now();
-      return index;
-    })
-    .catch((e) => { if (index) return index; throw e; })
-    .finally(() => { pending = null; });
-  return pending;
+// pathofexile.com answers 403 to the hosting server, so the list is a file: sync.mjs downloads it on a PC and it is
+// deployed with the code. It only changes when a patch adds mods.
+let index = null;
+export const tradeIndex = async () => (index ??= indexStats(JSON.parse(await readFile(STATS_FILE, 'utf8'))));
+
+// downloads the list and keeps only what indexStats reads (2 MB down to about a third)
+export async function syncTradeStats() {
+  const r = await fetch(STATS_URL, { headers: { 'user-agent': 'poe-profit-calculator/1.0' }, signal: AbortSignal.timeout(10000) });
+  if (!r.ok) throw new Error(`trade respondeu HTTP ${r.status}`);
+  const groups = (await r.json()).result.filter((g) => g.id === 'explicit' || g.id === 'fractured')
+    .map((g) => ({ id: g.id, entries: g.entries.filter((e) => !e.option && !e.text.includes('\n')).map(({ id, text }) => ({ id, text })) }));
+  if (!groups.some((g) => g.entries.length)) throw new Error('lista de mods do trade vazia');
+  await writeFile(STATS_FILE, JSON.stringify(groups));
+  return groups.reduce((n, g) => n + g.entries.length, 0);
 }

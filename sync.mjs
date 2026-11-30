@@ -1,4 +1,5 @@
 import { mkdir, writeFile } from 'node:fs/promises';
+import { syncTradeStats } from './trade.mjs';
 
 const UA = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36' };
 const LEAGUE = 'Covens';
@@ -74,6 +75,8 @@ const main = async () => {
   await mkdir(new URL('data/', import.meta.url), { recursive: true });
   await writeFile(new URL('data/strategies.json', import.meta.url), JSON.stringify({ syncedAt: new Date().toISOString(), league: LEAGUE, categories, strategies, icons }));
   console.log(`total: ${strategies.length}`);
+  // the trade mod list for the build importer; a failure keeps the file of the last run
+  await syncTradeStats().then((n) => console.log(`mods do trade: ${n}`), (e) => console.warn(`mods do trade não atualizados: ${e.message}`));
 };
 
 main().catch((e) => { console.error('Erro:', e.message); process.exit(1); });

@@ -4,7 +4,9 @@ import { calc, preFights, withPre } from './public/calc.js';
 import { summarize, CHAOS, DIVINE } from './extras/_exchange.mjs';
 import { belt, UNID, BELT_IDS } from './custom.mjs';
 import { at, smooth, exact, dayOf, forecast, backtest, sinal, confidence, liveCheck } from './forecast.mjs';
-import { sparkPrices } from './prices.mjs';
+import { gemPrice, sparkPrices } from './prices.mjs';
+import { decodeCode, parseItem, stripColors } from './public/build.js';
+import { deflateSync } from 'node:zlib';
 import { slug, candidateIds } from './import-history.mjs';
 import { hourPrices } from './import-hours.mjs';
 import { move17 } from './extras/inicio-liga.mjs';
@@ -204,6 +206,7 @@ try {
   const list = await menu.json();
   assert.ok(Array.isArray(list) && list.length > 0 && list.every((x) => x.group && (x.n === null || typeof x.n === 'number')));
   assert.equal((await call('/api/extras?league=Nope', { cookie: admin })).status, 400);
+  assert.equal((await call('/api/build/prices', { method: 'POST', cookie: admin, body: { league: 'Covens' } })).status, 400); // arrays missing
   for (let i = 0; i < 10; i++) assert.equal((await login('ghost', 'x')).status, 401);
   assert.equal((await login('ghost', 'x')).status, 429);
 } finally {
@@ -379,5 +382,48 @@ const hourMarkets = [
   mk('L', [CHAOS, 'Y'], { Y: 1, [CHAOS]: 50 }, { Y: 1, [CHAOS]: 50 }, { Y: 1, [CHAOS]: 50 }),
 ];
 assert.deepEqual([...hourPrices(hourMarkets, 'L', { X: { name: 'Thing' }, Y: { name: 'Other' } }, new Set(['thing']))], [['thing', 123]]);
+
+// gemPrice: the exact line; a corrupted line when the plain one is asked; quality 23 has its own line; a gem under
+// level 20 takes its level-1 line; nothing listed gives null
+assert.deepEqual(gemPrice({ '20/20': 5 }, 20, 20), { price: 5, variant: '20/20' });
+assert.deepEqual(gemPrice({ '21/20c': 7 }, 21, 20), { price: 7, variant: '21/20c' });
+assert.deepEqual(gemPrice({ '20/23': 9, '20/20': 3 }, 20, 23), { price: 9, variant: '20/23' });
+assert.deepEqual(gemPrice({ '1/20': 4 }, 12, 20), { price: 4, variant: '1/20' });
+assert.equal(gemPrice({}, 20, 20), null);
+
+// decodeCode: zlib + base64url, also with line breaks pasted into the code; the error messages of the page
+const xml = '<PathOfBuilding><Build level="90" className="Witch"/></PathOfBuilding>';
+const code = deflateSync(xml).toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+assert.equal(await decodeCode(code), xml);
+assert.equal(await decodeCode(code.replace(/(.{8})/g, '$1\n')), xml);
+await assert.rejects(decodeCode('  \n '), { message: 'Código vazio' });
+await assert.rejects(decodeCode('lixo!!'), { message: 'Código inválido: copie de novo no Path of Building' });
+await assert.rejects(decodeCode('bGl4bw=='), { message: 'Código inválido: copie de novo no Path of Building' }); // valid base64, not zlib
+
+// parseItem: a unique body armour (Sockets, a skipped variant line, a range, a crafted mod, Corrupted)
+const armour = parseItem(['Rarity: UNIQUE', "Kaom's Heart", 'Glorious Plate', 'Unique ID: 1', 'Item Level: 84', 'Quality: 0', 'LevelReq: 68',
+  'Sockets: R-R-R-G-G-B', 'Selected Variant: 2', 'Implicits: 1', '+(30-40)% to Armour',
+  '{variant:1}+10 to Strength', '{variant:2}{range:0.5}+(60-80) to maximum Life', '{crafted}+15% to Fire Resistance', 'Corrupted'].join('\n'));
+assert.deepEqual([armour.rarity, armour.name, armour.base, armour.links, armour.corrupted], ['unique', "Kaom's Heart", 'Glorious Plate', 6, true]);
+assert.deepEqual(armour.implicits, [{ text: '+35% to Armour', crafted: false, fractured: false }]);
+assert.deepEqual(armour.mods, [{ text: '+70 to maximum Life', crafted: false, fractured: false }, { text: '+15% to Fire Resistance', crafted: true, fractured: false }]);
+// a rare ring: no Sockets line, so no links; a fractured mod
+const ring = parseItem('Rarity: RARE\nDoom Coil\nOpal Ring\nImplicits: 1\n+12% to Lightning Resistance\n{fractured}+30% to Cold Resistance');
+assert.deepEqual([ring.rarity, ring.name, ring.base, ring.links], ['rare', 'Doom Coil', 'Opal Ring', 0]);
+assert.deepEqual(ring.implicits, [{ text: '+12% to Lightning Resistance', crafted: false, fractured: false }]);
+assert.deepEqual(ring.mods, [{ text: '+30% to Cold Resistance', crafted: false, fractured: true }]);
+// a magic flask has no base line
+const flask = parseItem('Rarity: MAGIC\nGranite Flask of Staunching\nImplicits: 0\n{crafted}Recovers 40% of Life Instantly');
+assert.deepEqual([flask.rarity, flask.base], ['magic', null]);
+assert.deepEqual(flask.mods, [{ text: 'Recovers 40% of Life Instantly', crafted: true, fractured: false }]);
+// a decimal range keeps one decimal: (1.5-2.5) with {range:1} is 2.5
+assert.equal(parseItem('Rarity: MAGIC\nX\nImplicits: 0\n{range:1}(1.5-2.5)% of Life Regenerated per second').mods[0].text, '2.5% of Life Regenerated per second');
+// a rare jewel from a real PoB file: the header lines before Implicits are ignored, and the whitespace line is no mod
+const jewel = parseItem(['Rarity: RARE', 'New Item', 'Crimson Jewel', 'Crafted: true', 'Prefix: {range:0.5}PercentIncreasedLifeJewel', 'Suffix: None',
+  'Quality: 0', 'LevelReq: 0', 'Implicits: 0', '\t\t', '+7% to Fire Damage over Time Multiplier', '6% increased maximum Life'].join('\n'));
+assert.deepEqual([jewel.rarity, jewel.name, jewel.base, jewel.implicits], ['rare', 'New Item', 'Crimson Jewel', []]);
+assert.deepEqual(jewel.mods, [{ text: '+7% to Fire Damage over Time Multiplier', crafted: false, fractured: false }, { text: '6% increased maximum Life', crafted: false, fractured: false }]);
+// colour codes go out of labels and item names
+assert.equal(stripColors('^xE05030Boss ^4<<Level 1-30>>'), 'Boss <<Level 1-30>>');
 
 console.log(`ok ${strategies.length} estratégias`);

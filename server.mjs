@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { dirname, extname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { fetchLivePrices, sparkPrices } from './prices.mjs';
+import { fetchLivePrices, gemPrice, sparkPrices } from './prices.mjs';
 import { belt, UNID, BELT_IDS, BELT_ICON } from './custom.mjs';
 import { STARTS, backtest, confidence, dayOf, forecast } from './forecast.mjs';
 import { hashPassword, verifyPassword, sign, verify } from './auth.mjs';
@@ -47,10 +47,10 @@ const recordDay = (league, cache) => (recording = recording.catch(() => {}).then
 const refreshPrices = async (league) => {
   const base = JSON.parse(await readFile(join(ROOT, 'data', 'strategies.json'), 'utf8'));
   const wanted = new Set([...BELT_IDS, ...base.strategies.flatMap((s) => [...s.req, ...s.rew].map((l) => l.item))]);
-  const { prices, counts, spark, market } = await fetchLivePrices(league, wanted).catch(() => ({ prices: {} }));
+  const { prices, counts, spark, market, gear } = await fetchLivePrices(league, wanted).catch(() => ({ prices: {} }));
   // empty result = every request failed: keep the old cache if there is one
   if (!Object.keys(prices).length) return null;
-  const cache = { at: new Date().toISOString(), prices, counts, spark, market };
+  const cache = { at: new Date().toISOString(), prices, counts, spark, market, gear };
   await writeFile(join(ROOT, 'data', `prices-${leagueFile(league)}.json`), JSON.stringify(cache));
   await recordDay(league, cache).catch((e) => console.error('histórico não gravado:', e.message));
   return cache;
@@ -236,6 +236,39 @@ const itemHistory = async (u, res) => {
   json(res, 200, { id, name: line?.name ?? id, icon: base.icons?.[id] ?? (BELT_IDS.includes(id) ? BELT_ICON : null), league, day, now, past, cur, band, at, hours, count: cache?.counts?.[id] ?? null, volume: cache?.market?.find((m) => m.id === id)?.volume ?? null });
 };
 
+// POST /api/build/prices: the prices of a build's uniques and gems, from the gear index of the last price refresh.
+// Each answer sits at the index of the request it answers.
+const buildPrices = async (req, res) => {
+  const { league, uniques, gems } = await readBody(req);
+  if (!LEAGUES.includes(league)) return json(res, 400, { error: 'Liga inválida' });
+  const okName = (x) => typeof x?.name === 'string' && x.name.length <= 100;
+  if (!Array.isArray(uniques) || !Array.isArray(gems) || uniques.length > 100 || gems.length > 200
+    || !uniques.every((x) => okName(x) && Number.isFinite(x.links))
+    || !gems.every((x) => okName(x) && Number.isFinite(x.level) && Number.isFinite(x.quality))) return json(res, 400, { error: 'Dados inválidos' });
+  const cache = await readFile(join(ROOT, 'data', `prices-${leagueFile(league)}.json`), 'utf8').then(JSON.parse, () => null);
+  const gear = cache?.gear;
+  if (!gear) return json(res, 503, { error: 'Sem preços de equipamento ainda: clique em Atualizar preços' });
+  // hasOwn: a name such as "constructor" must not find a prototype property
+  const has = Object.hasOwn;
+  // Path of Building writes names without accents (Doppelganger Guise), poe.ninja with them: on a miss, compare without accents
+  const plain = (s) => s.normalize('NFD').replace(/\p{M}/gu, '');
+  json(res, 200, {
+    uniques: uniques.map(({ name, links }) => {
+      const key = has(gear.uniques, name) ? name : Object.keys(gear.uniques).find((k) => plain(k) === plain(name));
+      const u = key === undefined ? null : gear.uniques[key];
+      // the 5- and 6-link lines when poe.ninja has them, else the plain one, else any
+      const v = u && ((links === 5 || links === 6) && has(u.p, links) ? u.p[links] : u.p[0] ?? Object.values(u.p)[0]);
+      return v ? { price: v[0], listings: v[1], min: v[2], max: v[3], icon: u.icon } : null;
+    }),
+    gems: gems.map(({ name, level, quality }) => {
+      const k = [name, `${name} Support`].find((x) => has(gear.gems, x));
+      const g = k === undefined ? null : gear.gems[k];
+      const r = g && gemPrice(g.v, level, quality);
+      return r ? { ...r, icon: g.icon } : null;
+    }),
+  });
+};
+
 // shortcut: users in one JSON file, fine for dozens of logins; move to a database if it grows
 const USERS_FILE = join(DATA_DIR, 'users.json');
 await mkdir(DATA_DIR, { recursive: true });
@@ -364,6 +397,7 @@ const server = createServer(async (req, res) => {
     if (u.pathname === '/api/admin/users') return await adminUsers(req, res, u, me);
     if (u.pathname === '/api/data') return await api(u, res);
     if (u.pathname === '/api/history') return await itemHistory(u, res);
+    if (u.pathname === '/api/build/prices' && req.method === 'POST') return await buildPrices(req, res);
     if (u.pathname === '/api/extras') return await extrasList(u, res);
     if (u.pathname.startsWith('/api/extra/')) return await extra(u, res, u.pathname.slice('/api/extra/'.length));
 

@@ -2,6 +2,7 @@ const UA = { 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKi
 const EXCHANGE = ['Currency', 'Fragment', 'DivinationCard', 'Essence', 'DeliriumOrb', 'Tattoo', 'Runegraft', 'AllflameEmber', 'Astrolabe', 'Oil', 'Fossil', 'Omen', 'Artifact', 'Resonator', 'Scarab'];
 const STASH = ['Invitation', 'Beast', 'Map', 'UniqueMap', 'BlightedMap', 'UniqueWeapon', 'UniqueArmour', 'UniqueAccessory', 'UniqueFlask', 'UniqueJewel', 'UniqueRelic', 'SkillGem', 'ClusterJewel', 'Wombgift', 'Vial', 'ShrineBelt'];
 const WATCH = ['corpses', 'jewel', 'currency', 'flask', 'accessory', 'map', 'deepwater'];
+const UNIQUES = ['UniqueWeapon', 'UniqueArmour', 'UniqueAccessory', 'UniqueFlask', 'UniqueJewel'];
 
 // shortcut: requests run one by one with a 10s timeout, so a hung network can take minutes; upgrade to parallel fetch if that hurts
 const getJson = async (url) => {
@@ -16,13 +17,24 @@ const getJson = async (url) => {
 // so each price can be one day off; fine for "a week ago" and for a chart, not for exact dates
 export const sparkPrices = (now, s) => (now > 0 && s?.length === 7 && s[6] > -100 ? s.map((x) => (x == null ? null : now * (100 + x) / (100 + s[6]))) : null);
 
+// poe.ninja lists gems only at the levels and qualities that trade. A gem asked for another one takes the nearest
+// listed one: the corrupted variant, or level 1 (what it costs to buy) for a gem under level 20.
+export function gemPrice(v, level, quality) {
+  const q = quality >= 23 ? 23 : quality >= 20 ? 20 : 0;
+  const keys = q ? [`${level}/${q}`, `${level}/${q}c`, `${level}/20`, `${level}/20c`] : [];
+  keys.push(`${level}`, `${level}c`);
+  if (level < 20) { if (q) keys.push(`1/${q}`); keys.push('1'); }
+  const k = keys.find((x) => Object.hasOwn(v, x));
+  return k === undefined ? null : { price: v[k], variant: k };
+}
+
 // Chaos prices, poe.ninja listing counts and 7-day sparklines for the wanted item ids only, plus `market`: every item
 // traded on the Currency Exchange with its volume, wanted or not. The same requests give all of it, so nothing here
 // costs an extra call. A failed request is skipped, never aborts.
 export async function fetchLivePrices(league, wantedIds) {
   const wanted = new Set(wantedIds);
   wanted.add('divine-orb');
-  const prices = {}, counts = {}, spark = {}, market = [], seen = new Set();
+  const prices = {}, counts = {}, spark = {}, market = [], seen = new Set(), gear = { uniques: {}, gems: {} };
   // a count is kept only together with the price of the same line (exchange lines have no count)
   const put = (id, v, n, s) => {
     if (!wanted.has(id) || id in prices || !Number.isFinite(v)) return;
@@ -54,6 +66,16 @@ export async function fetchLivePrices(league, wantedIds) {
       for (const l of j.lines) {
         put(l.detailsId, l.chaosValue, l.listingCount, l.sparkLine);
         if (t === 'UniqueMap') uniqueMaps.set(l.detailsId, l);
+        // a unique has several lines (variants, 5 and 6 links); per link count the one with the most listings is its
+        // price, and the cheapest and dearest lines are kept too: for a Watcher's Eye the variant decides the price
+        if (UNIQUES.includes(t)) {
+          const g = gear.uniques[l.name] ??= { icon: l.icon, p: {} }, k = l.links >= 5 ? l.links : 0, o = g.p[k];
+          g.p[k] = [...(!o || l.listingCount > o[1] ? [l.chaosValue, l.listingCount] : o.slice(0, 2)), Math.min(o?.[2] ?? Infinity, l.chaosValue), Math.max(o?.[3] ?? 0, l.chaosValue)];
+        }
+        if (t === 'SkillGem') {
+          const g = gear.gems[l.name] ??= { icon: l.icon, v: {} };
+          g.v[l.variant] ??= l.chaosValue;
+        }
       }
     } catch (e) { warn(t, e); }
   }
@@ -73,5 +95,5 @@ export async function fetchLivePrices(league, wantedIds) {
     }
     for (const id of watchIds) put(id, byId.get(Number(id.match(/^poewatch-(\d+)/)[1])));
   }
-  return { prices, counts, spark, market };
+  return { prices, counts, spark, market, gear };
 }

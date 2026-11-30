@@ -72,6 +72,7 @@
   .ctl{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;box-shadow:var(--shadow)}
   .ctl label{display:flex;align-items:center;gap:8px;white-space:nowrap;color:var(--muted)}
   #q,#xq{width:240px;max-width:100%}
+  #bcode{display:block;width:100%;font:13px/1.45 ui-monospace,Consolas,monospace;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:8px 10px;resize:vertical}
   .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin:0 0 16px}
   .stat,.pod{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px;box-shadow:var(--shadow)}
   .stat{position:relative;overflow:hidden}
@@ -132,6 +133,10 @@
   .warn{color:var(--warn)}
   .err{color:var(--neg)}
   .muted,small{color:var(--muted)}
+  .r-unique{color:#e08a45}
+  .r-relic{color:#82ad6a}
+  .r-rare{color:#e9d77a}
+  .r-magic{color:#8f8fff}
   td.pos,td.neg{font-weight:700}
   .ico{width:28px;height:28px;object-fit:contain;flex:none;vertical-align:middle;border-radius:4px;filter:drop-shadow(0 2px 4px rgba(0,0,0,.5))}
   .ico.s{width:18px;height:18px}
@@ -207,10 +212,12 @@
   </div>
   <nav id="nav"></nav>
   <nav id="extras"></nav>
+  <nav id="ferr"></nav>
 </aside>
 <main id="main"><p class="muted"><span class="spin"></span> Carregando...</p></main>
 <script type="module">
 import { calc, preFights, withPre } from './calc.js';
+import { decodeCode, readBuild } from './build.js';
 
 // a 401 means the session ended: go to the login page and leave the pending call unresolved
 const api = (url, opts) => fetch(url, opts).then((r) => {
@@ -339,6 +346,7 @@ function route() {
   const [k, ...rest] = hash.replace(/^#\/?/, '').split('/');
   const arg = dec(rest.join('/'));
   if (k === 'admin') return adminView();
+  if (k === 'b') return buildView();
   if (!D) return;
   if (k === 's') detail(arg);
   else if (k === 'x') extraView(arg);
@@ -501,7 +509,7 @@ function updateDetail() {
 // calculadoras extras (extras/<slug>.mjs): uma tabela generica para qualquer uma delas
 function navOn() {
   const here = location.hash || '#/top';
-  document.querySelectorAll('#nav a, #extras a').forEach((a) => {
+  document.querySelectorAll('#nav a, #extras a, #ferr a').forEach((a) => {
     const on = a.getAttribute('href') === here;
     a.classList.toggle('on', on);
     // opened without saving: the section of the open page is not the user's choice
@@ -784,6 +792,101 @@ function drawHist(range = 'all') {
 }
 window.addEventListener('resize', () => drawHist(hRange));
 
+// #/b: imports a Path of Building build. The code stays in this browser; the prices come from /api/build/prices
+let bTok = 0; // number of the last import: an answer to an older one is ignored
+function buildView() {
+  cur = null;
+  main.innerHTML = `
+    <h2>Importar build</h2>
+    <p class="note">Cole o código de exportação do Path of Building (Import/Export Build, botão Generate). O código fica guardado só neste navegador.</p>
+    <textarea id="bcode" rows="4" spellcheck="false"></textarea>
+    <p><button id="bgo" class="primary">Importar</button> <button id="bclr">Limpar</button> <span class="err" id="be"></span></p>
+    <div id="bout"></div>`;
+  const saved = store.get('build') ?? '';
+  $('#bcode').value = saved;
+  $('#bgo').addEventListener('click', () => importBuild($('#bcode').value));
+  $('#bclr').addEventListener('click', () => {
+    bTok++;
+    store.del('build');
+    $('#bcode').value = '';
+    $('#be').textContent = '';
+    $('#bout').innerHTML = '';
+  });
+  // also runs on every route(), so a league change refreshes the prices of the saved build
+  if (saved) importBuild(saved);
+}
+
+async function importBuild(code) {
+  const tok = ++bTok, want = location.hash, lg = liga;
+  let b = null, msg = '';
+  try {
+    const doc = new DOMParser().parseFromString(await decodeCode(code), 'application/xml');
+    if (doc.querySelector('parsererror') || !doc.querySelector('Build')) throw new Error('Código inválido: copie de novo no Path of Building');
+    b = readBuild(doc);
+  } catch (e) {
+    msg = e.message;
+  }
+  if (tok !== bTok || location.hash !== want) return;
+  $('#be').textContent = msg;
+  if (!b) { $('#bout').innerHTML = ''; return; }
+  store.set('build', code);
+  $('#bout').innerHTML = '<p class="muted"><span class="spin"></span> Carregando preços...</p>';
+  const uniques = b.items.filter((i) => i.rarity === 'unique' || i.rarity === 'relic').map((i) => ({ name: i.name, links: i.links }));
+  const gems = b.groups.flatMap((g) => g.gems.map((x) => ({ name: x.name, level: x.level, quality: x.quality })));
+  // a failed price request leaves the build on screen, without prices
+  let pr = { uniques: [], gems: [] };
+  try {
+    const r = await api('/api/build/prices', { method: 'POST', headers: JSON_HEADERS, body: JSON.stringify({ league: lg, uniques, gems }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    pr = j;
+  } catch (e) {
+    if (tok === bTok && location.hash === want) $('#be').textContent = e.message;
+  }
+  if (tok !== bTok || location.hash !== want) return;
+  $('#bout').innerHTML = buildHtml(b, pr, lg);
+}
+
+// the imported build: stats, equipment and gems. pr holds the prices, each at the index of its request
+function buildHtml(b, pr, lg) {
+  const U = b.items.filter((i) => i.rarity === 'unique' || i.rarity === 'relic');
+  const G = b.groups.flatMap((g) => g.gems);
+  const up = new Map(U.map((it, k) => [it, pr.uniques?.[k]]));
+  const gp = new Map(G.map((x, k) => [x, pr.gems?.[k]]));
+  const S = b.stats, num = (v) => (Number.isFinite(v) ? Math.round(v).toLocaleString('pt-BR') : '-');
+  const dps = [S.FullDPS, S.CombinedDPS, S.TotalDPS].find((v) => v > 0);
+  const cards = [['Vida', S.Life], ['Energy Shield', S.EnergyShield], ['Mana', S.Mana], ['DPS', dps], ['Vida efetiva', S.TotalEHP], ['Armadura', S.Armour], ['Evasão', S.Evasion]]
+    .filter(([, v]) => v > 0).map(([l, v]) => `<div class="stat"><span class="lbl">${l}</span><b>${num(v)}</b></div>`);
+  if (Number.isFinite(S.FireResist)) cards.push(`<div class="stat"><span class="lbl">Resistências</span><b>${[S.FireResist, S.ColdResist, S.LightningResist, S.ChaosResist].map((v) => num(v)).join(' / ')}</b></div>`);
+  const found = [...(pr.uniques ?? []), ...(pr.gems ?? [])].reduce((a, p) => a + (p?.price > 0 ? p.price : 0), 0);
+  const semPreco = b.items.filter((i) => i.rarity !== 'unique').length;
+  cards.push(`<div class="stat"><span class="lbl">Únicos e gemas</span><b>${esc(money(found))}</b>${semPreco ? `<small>${semPreco} itens sem preço</small>` : ''}</div>`);
+  const skill = b.groups.find((g) => g.main)?.gems.find((x) => !x.support);
+  const modHtml = (m) => `<span class="${esc(m.crafted ? 'r-magic' : m.fractured ? 'r-rare' : '')}">${esc(m.text)}</span>`;
+  const itemRows = b.items.map((it) => {
+    const p = it.rarity === 'unique' ? up.get(it) : null;
+    const tagged = it.rarity === 'unique' || it.rarity === 'relic';
+    const chips = [it.links >= 5 ? `${it.links}L` : '', it.corrupted ? 'Corrompido' : ''].filter(Boolean).map((c) => `<span class="chip">${esc(c)}</span>`).join(' ');
+    const base = it.base ? `<br><small class="muted">${esc(it.base)}</small>` : '';
+    const mods = [...it.implicits.map((m) => `<small class="muted">${modHtml(m)}</small>`), ...it.mods.map((m) => `<small>${modHtml(m)}</small>`)].join('<br>');
+    return `<tr><td>${esc(it.slot)}</td><td><span class="wi">${p ? ico(p.icon) : ''}<span><span class="${esc(`r-${it.rarity}`)}">${esc(it.name)}</span>${base}<br>${chips} ${tagged ? links(it.name, lg) : ''}</span></span></td><td class="num">${p ? esc(money(p.price)) + (p.max > 2 * p.min ? `<br><small class="muted" title="O preço deste único depende da variante ou dos mods; o valor de cima é o da variante mais anunciada">de ${esc(money(p.min))} a ${esc(money(p.max))}</small>` : '') : '-'}</td><td class="num">${p && Number.isFinite(p.listings) ? p.listings.toLocaleString('pt-BR') : '-'}</td><td>${mods}</td></tr>`;
+  });
+  const gemRows = b.groups.flatMap((g) => g.gems.map((x, j) => {
+    const p = gp.get(x);
+    const grp = j ? '<td></td>' : `<td>${esc(g.slot)}${g.label ? `<br><small>${esc(g.label)}</small>` : ''}${g.main ? ' <span class="chip">principal</span>' : ''}</td>`;
+    return `<tr>${grp}<td><span class="wi">${p ? ico(p.icon) : ''}<span${x.support ? ' class="muted"' : ''}>${esc(x.name)}</span>${links(x.name, lg)}</span></td><td class="num">${esc(`${x.level} / ${x.quality}`)}</td><td class="num">${p ? esc(money(p.price)) : '-'}</td></tr>`;
+  }));
+  return `
+    <h3>${esc(b.ascendancy || b.className)} · nível ${esc(b.level)}</h3>
+    ${skill ? `<p><span class="chip">${esc(skill.name)}</span></p>` : ''}
+    <div class="stats">${cards.join('')}</div>
+    <h3>Equipamento</h3>
+    <div class="card"><table><thead><tr><th>Slot</th><th>Item</th><th class="num">Preço</th><th class="num">Anúncios</th><th>Mods</th></tr></thead><tbody>${itemRows.join('')}</tbody></table></div>
+    <h3>Gemas</h3>
+    <div class="card"><table><thead><tr><th>Grupo</th><th>Gema</th><th class="num">Nível / qualidade</th><th class="num">Preço</th></tr></thead><tbody>${gemRows.join('')}</tbody></table></div>
+    <p class="note">Raros, mágicos e bases ainda não têm preço nem busca por mods: isso vem na próxima etapa. O preço de um único é o da versão mais anunciada; nos que mudam com os mods (Watcher's Eye, Forbidden Flame e Flesh, jóias Timeless) ele é só o piso. Os números de vida e DPS são os que o Path of Building calculou.</p>`;
+}
+
 // #/admin: logins; the server answers 403 to anyone who is not an admin
 async function adminView() {
   cur = null;
@@ -876,6 +979,7 @@ $('aside').addEventListener('click', (e) => {
   const s = e.target.closest('summary');
   if (s) store.set('sec:' + s.parentElement.dataset.sec, s.parentElement.open ? '0' : '1');
 });
+$('#ferr').innerHTML = sec('Ferramentas', '<a href="#/b">Importar build</a>');
 loadExtras();
 load(false);
 </script>
